@@ -44,6 +44,8 @@ const decodeNoticeUpdate = Schema.decodeUnknownOption(
 );
 
 export interface AcpClientOptions {
+  /** Set to false to receive notifications through handlers only. */
+  readonly rawNotifications?: boolean;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   readonly logger?: (event: AcpProtocol.AcpProtocolLogEvent) => Effect.Effect<void, never>;
@@ -51,6 +53,7 @@ export interface AcpClientOptions {
   readonly onTermination?: AcpProtocol.AcpPatchedProtocolOptions["onTermination"];
   readonly onOutgoingResponseFailure?: AcpProtocol.AcpPatchedProtocolOptions["onOutgoingResponseFailure"];
   readonly onOutgoingResponse?: AcpProtocol.AcpPatchedProtocolOptions["onOutgoingResponse"];
+  readonly onUndecodableNotification?: AcpProtocol.AcpPatchedProtocolOptions["onUndecodableNotification"];
   readonly transformStdout?: (
     stdout: ChildProcessSpawner.ChildProcessHandle["stdout"],
   ) => AcpProtocol.AcpStdio["stdin"];
@@ -63,7 +66,7 @@ type AcpClientRaw = {
   /**
    * Inbound notifications. Unread ones are kept best-effort: the newest 32 whose
    * JSON lines fit in 16Mi characters, always including the latest. Ends with the
-   * connection.
+   * connection. With `rawNotifications: false` the stream is empty.
    */
   readonly notifications: Stream.Stream<AcpProtocol.AcpIncomingNotification>;
   readonly request: (method: string, payload: unknown) => Effect.Effect<unknown, AcpError.AcpError>;
@@ -284,6 +287,8 @@ interface BufferedNotificationHandler<A> {
   readonly pending: Array<A>;
 }
 
+const isPromptSuggestionsUpdate = Schema.is(AcpSchemaV1.PromptSuggestionsUpdate);
+
 function normalizeContentBlock(content: AcpSchemaV2.ContentBlock): AcpSchema.ContentBlock {
   switch (content.type) {
     case "text":
@@ -460,6 +465,32 @@ function normalizeSessionUpdate(
             return normalized === undefined ? [] : [normalized];
           }),
           ...(known._meta === undefined ? {} : { _meta: known._meta }),
+        },
+      };
+    }
+    // Newer than the v2 schema we generate from, so the v1 shape validates it.
+    case "prompt_suggestions_update": {
+      if (!isPromptSuggestionsUpdate(update)) {
+        return {
+          ...base,
+          update: {
+            sessionUpdate: "_t3_unknown",
+            originalSessionUpdate: update.sessionUpdate,
+            raw: update,
+          },
+        };
+      }
+      const known = update;
+      return {
+        ...base,
+        update: {
+          sessionUpdate: "prompt_suggestions_update",
+          suggestions: known.suggestions.map((suggestion) => ({
+            prompt: suggestion.prompt.map((block) =>
+              normalizeContentBlock(block as AcpSchemaV2.ContentBlock),
+            ),
+          })),
+          ...(known._meta == null ? {} : { _meta: known._meta }),
         },
       };
     }
@@ -694,10 +725,14 @@ function toV2InitializeRequest(
   request: AcpSchema.InitializeRequest,
 ): AcpSchemaV2.InitializeRequest {
   const capabilities = request.clientCapabilities;
+  // Unstable and newer than the v2 schema release we generate from; v2 agents read it here.
+  const promptSuggestions =
+    capabilities?.session?.promptSuggestions == null ? {} : { session: { promptSuggestions: {} } };
   return {
     protocolVersion: 2,
     info: request.clientInfo ?? { name: "t3-code", version: "unknown" },
     capabilities: {
+      ...promptSuggestions,
       ...(capabilities?.auth?.terminal === true ? { auth: { terminal: {} } } : {}),
       ...(capabilities?.elicitation == null ? {} : { elicitation: capabilities.elicitation }),
       ...(capabilities?._meta === undefined ? {} : { _meta: capabilities._meta }),
@@ -894,6 +929,7 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
 
   const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
     stdio: stdio,
+    rawNotifications: options.rawNotifications ?? true,
     ...(terminationError ? { terminationError } : {}),
     serverRequestMethods: new Set(AcpRpcs.CompatClientRpcs.requests.keys()),
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),
@@ -920,6 +956,9 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
       ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
       : {}),
     ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
+    ...(options.onUndecodableNotification
+      ? { onUndecodableNotification: options.onUndecodableNotification }
+      : {}),
     transformSessionUpdate: (notification) => {
       const normalized =
         negotiatedProtocolGeneration === 1
